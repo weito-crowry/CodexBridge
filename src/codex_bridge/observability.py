@@ -60,6 +60,18 @@ _WORKFLOW_UI_ROUTE_TEMPLATES = frozenset(
         "/ui-api/control/workflow-definitions/{definition_id}/metadata",
         "/ui-api/control/workflow-definitions/{definition_id}/revisions/{revision}",
         "/ui-api/control/workflow-definitions/{definition_id}/graph",
+        "/ui-api/control/workflow-runs/{run_id}/debug",
+        "/ui-api/control/workflow-runs/{run_id}/debug/executions/{execution_id}",
+        "/ui-api/control/workflow-runs/{run_id}/debug/breakpoints",
+        "/ui-api/control/workflow-runs/{run_id}/debug/breakpoints/{breakpoint_id}",
+        "/ui-api/control/workflow-runs/{run_id}/debug/commands",
+        "/ui-api/control/workflow-runs/{run_id}/debug/inspect",
+        "/ui-api/control/workflow-runs/{run_id}/debug/preview",
+        "/ui-api/control/workflow-runs/{run_id}/debug/executions/{execution_id}/breakpoints",
+        "/ui-api/control/workflow-runs/{run_id}/debug/executions/{execution_id}/breakpoints/{breakpoint_id}",
+        "/ui-api/control/workflow-runs/{run_id}/debug/executions/{execution_id}/commands",
+        "/ui-api/control/workflow-runs/{run_id}/debug/executions/{execution_id}/inspect",
+        "/ui-api/control/workflow-runs/{run_id}/debug/executions/{execution_id}/preview",
         "/ui-api/control/workflows",
         "/ui-api/control/workflows-summary",
         "/ui-api/control/workflows/{workflow_id}",
@@ -387,6 +399,30 @@ def workflow_ui_route_template(path: object, method: object) -> str | None:
         if len(parts) == 6 and parts[4] == "revisions":
             return "/ui-api/control/workflow-definitions/{definition_id}/revisions/{revision}"
         return None
+    if parts[:3] == ["ui-api", "control", "workflow-runs"]:
+        if len(parts) == 5 and parts[4] == "debug":
+            return "/ui-api/control/workflow-runs/{run_id}/debug"
+        if len(parts) == 6 and parts[4] == "debug":
+            suffix = parts[5]
+            if suffix in {"breakpoints", "commands", "inspect", "preview"}:
+                return f"/ui-api/control/workflow-runs/{{run_id}}/debug/{suffix}"
+        if len(parts) == 7 and parts[4:6] == ["debug", "breakpoints"]:
+            return "/ui-api/control/workflow-runs/{run_id}/debug/breakpoints/{breakpoint_id}"
+        if len(parts) == 7 and parts[4:6] == ["debug", "executions"]:
+            return "/ui-api/control/workflow-runs/{run_id}/debug/executions/{execution_id}"
+        if len(parts) == 8 and parts[4:6] == ["debug", "executions"]:
+            suffix = parts[7]
+            if suffix in {"breakpoints", "commands", "inspect", "preview"}:
+                return (
+                    "/ui-api/control/workflow-runs/{run_id}/debug/executions/"
+                    f"{{execution_id}}/{suffix}"
+                )
+        if len(parts) == 9 and parts[4:6] == ["debug", "executions"] and parts[7] == "breakpoints":
+            return (
+                "/ui-api/control/workflow-runs/{run_id}/debug/executions/"
+                "{execution_id}/breakpoints/{breakpoint_id}"
+            )
+        return None
     if parts[:3] == ["ui-api", "control", "workflows"]:
         if len(parts) == 4:
             return "/ui-api/control/workflows/{workflow_id}"
@@ -408,6 +444,7 @@ def is_workflow_ui_request_path(path: object) -> bool:
             "/ui-api/control/workflow-projects",
             "/ui-api/control/workflow-definitions",
             "/ui-api/control/workflow-definitions-summary",
+            "/ui-api/control/workflow-runs",
             "/ui-api/control/workflows",
             "/ui-api/control/workflows-summary",
         )

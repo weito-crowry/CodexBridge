@@ -41,6 +41,12 @@ from .contracts import (
     sha256_json,
     validate_output,
 )
+from .debug_control_service import (
+    DebugControlError,
+    DebugRunContext,
+    DebugStartOptions,
+    WorkflowDebugControlService,
+)
 from .definitions import DefinitionRepositoryUnavailable, WorkflowDefinitionRepository
 from .diagnostic_log import append_lifecycle_event, read_lifecycle_events
 from .execution_layout_pins import WorkflowExecutionLayoutPinStore
@@ -361,6 +367,7 @@ class _PreparedStrictSavedRun:
     worktree_admission: WorktreeAdmissionV1 | None = field(default=None, repr=False)
     derived_execution_sha256: str | None = None
     derived_execution: dict[str, Any] | None = field(default=None, repr=False)
+    debug_options: DebugStartOptions | None = field(default=None, repr=False)
 
     def __repr__(self) -> str:
         return "_PreparedStrictSavedRun(<redacted>)"
@@ -470,6 +477,7 @@ class WorkflowService:
             self.get_workflow_monitoring_snapshot,
             self._cache_unverified_summary_candidate,
         )
+        self._debug_control = WorkflowDebugControlService(self._resolve_debug_run)
         set_lifecycle_handler = getattr(worker_manager, "set_lifecycle_handler", None)
         if callable(set_lifecycle_handler):
             set_lifecycle_handler(self._on_worker_lifecycle)
@@ -477,6 +485,10 @@ class WorkflowService:
     @property
     def _allowed_roots(self) -> tuple[str, ...]:
         return tuple(self._worker_manager.allowed_roots)
+
+    @property
+    def debug_control(self) -> WorkflowDebugControlService:
+        return self._debug_control
 
     async def workflow_debug(self, operation: str, payload: dict[str, Any]) -> dict[str, Any]:
         from .data_inspector import UnsupportedInspectionRun
@@ -770,8 +782,11 @@ class WorkflowService:
         input_data: Any,
         workspace_root: str,
         legacy_null_input_as_empty: bool = False,
+        debug_options: DebugStartOptions | None = None,
     ) -> WorkflowSnapshot:
         """Start one explicitly selected immutable definition revision."""
+        if debug_options is not None and type(debug_options) is not DebugStartOptions:
+            raise WorkflowRequestError("debug request is invalid")
         if self._enable_strict_child_workflows and bool(getattr(repository, "supports_d6", False)):
             get_d6 = getattr(repository, "get_d6", None)
             if callable(get_d6):
@@ -793,6 +808,7 @@ class WorkflowService:
                         client_request_id,
                         input_data,
                         workspace_root,
+                        debug_options=debug_options,
                     )
                     return await self._admit_d6_saved_run(
                         prepared_d6,
@@ -825,6 +841,7 @@ class WorkflowService:
                 client_request_id,
                 input_data,
                 workspace_root,
+                debug_options=debug_options,
             )
             async with self._start_lock:
                 try:
@@ -879,6 +896,7 @@ class WorkflowService:
                         raise WorkflowReconciliationRequired(
                             _invalid_strict_snapshot(existing)
                         ) from None
+                    await self._verify_existing_debug_replay_mode(existing, debug_options)
                     inspection = await asyncio.to_thread(
                         _inspect_run,
                         self._state_root,
@@ -913,6 +931,8 @@ class WorkflowService:
                     client_request_id=client_request_id,
                 )
 
+        if debug_options is not None:
+            raise DebugControlError("debug_unsupported")
         if input_data is _SAVED_RUN_INPUT_MISSING:
             input_data = {}
         elif legacy_null_input_as_empty and input_data is None:
@@ -940,12 +960,46 @@ class WorkflowService:
             saved_reference=reference,
         )
 
+    async def _verify_existing_debug_replay_mode(
+        self,
+        existing: _RequestRow,
+        debug_options: DebugStartOptions | None,
+    ) -> None:
+        if debug_options is None:
+            try:
+                initialized = await asyncio.to_thread(
+                    self._debug_control.has_initialized_root_session,
+                    existing.run_id,
+                )
+            except DebugControlError:
+                raise WorkflowReconciliationRequired(_invalid_strict_snapshot(existing)) from None
+            if initialized:
+                raise WorkflowRequestConflict(
+                    "request ID is already bound to different debug settings"
+                )
+            return
+
+        try:
+            await asyncio.to_thread(
+                self._debug_control.require_initialized,
+                existing.run_id,
+                debug_options,
+            )
+        except DebugControlError as error:
+            if error.error_code in {"debug_not_found", "debug_binding_mismatch"}:
+                raise WorkflowRequestConflict(
+                    "request ID is already bound to different debug settings"
+                ) from None
+            raise WorkflowReconciliationRequired(_invalid_strict_snapshot(existing)) from None
+
     def _prepare_strict_saved_run(
         self,
         saved: Any,
         client_request_id: str,
         input_data: Any,
         workspace_root: str,
+        *,
+        debug_options: DebugStartOptions | None = None,
     ) -> _PreparedStrictSavedRun:
         if (
             not isinstance(client_request_id, str)
@@ -1061,6 +1115,7 @@ class WorkflowService:
             definition=copy.deepcopy(saved.definition),
             normalized_input=copy.deepcopy(normalized),
             worktree_admission=worktree_admission,
+            debug_options=debug_options,
         )
 
     def _reserve_d6_root(
@@ -1071,6 +1126,7 @@ class WorkflowService:
         client_request_id: str,
         input_data: Any,
         workspace_root: str,
+        debug_options: DebugStartOptions | None = None,
     ) -> Any:
         """Privately reserve a saved D6 root without starting a worker."""
         if not self._enable_isolated_strict_runtime:
@@ -1088,6 +1144,7 @@ class WorkflowService:
             client_request_id,
             input_data,
             workspace_root,
+            debug_options=debug_options,
         )
         agent_config = D6AgentReservationConfigV1(
             allowed_roots=self._allowed_roots,
@@ -1172,6 +1229,7 @@ class WorkflowService:
                         client_request_id=client_request_id,
                         input_data=prepared.normalized_input,
                         workspace_root=prepared.workspace_root,
+                        debug_options=prepared.debug_options,
                     )
                 except Exception as error:
                     from .d6_reservation import D6ReservationConflict
@@ -1187,6 +1245,10 @@ class WorkflowService:
                     raise WorkflowReconciliationRequired(
                         _invalid_strict_snapshot(existing)
                     ) from None
+                await self._verify_existing_debug_replay_mode(
+                    existing,
+                    prepared.debug_options,
+                )
                 if existing.state == "queued":
                     await self._transition_strict_state(
                         existing,
@@ -1237,6 +1299,7 @@ class WorkflowService:
                     client_request_id=client_request_id,
                     input_data=prepared.normalized_input,
                     workspace_root=prepared.workspace_root,
+                    debug_options=prepared.debug_options,
                 )
             except WorkflowConcurrencyConflict:
                 raise
@@ -1325,6 +1388,43 @@ class WorkflowService:
                 row.run_id,
                 reserved.run_directory,
             )
+            if prepared.debug_options is not None:
+                diagnostic.begin(WorkflowStartupStage.REQUEST_RESERVED)
+                try:
+                    from .checkpoint_readers import checkpoint_binding
+
+                    root_binding = checkpoint_binding(reserved.context.manifest)
+                    await asyncio.to_thread(
+                        self._debug_control.initialize_run,
+                        reserved.run_directory,
+                        root_binding,
+                        target_workflow_id=reserved.context.manifest.workflow_id,
+                        options=prepared.debug_options,
+                    )
+                except Exception:
+                    diagnostic.fail(None, reason=WorkflowStartupFailureReason.EXCEPTION)
+                    await self._transition_strict_state(
+                        row,
+                        "failed_to_start",
+                        verification=reserved,
+                    )
+                    append_lifecycle_event(
+                        reserved.run_directory,
+                        source="bridge",
+                        event="request_start_failed",
+                        run_id=row.run_id,
+                        workflow_id=row.workflow_id,
+                        state="failed_to_start",
+                        reason_code="debug_session_initialization_failed",
+                        exception_class="WorkflowDebugControlError",
+                    )
+                    failed_row = replace(row, state="failed_to_start")
+                    raise WorkflowStartFailed(
+                        await self._snapshot_for_row(
+                            failed_row,
+                            forced_state="failed_to_start",
+                        )
+                    ) from None
             diagnostic.begin(WorkflowStartupStage.REQUEST_RESERVED)
             diagnostic.complete_if_active(WorkflowStartupStage.REQUEST_RESERVED)
             try:
@@ -1715,6 +1815,43 @@ class WorkflowService:
             row.run_id,
             canonical_run_dir,
         )
+        if prepared.debug_options is not None:
+            diagnostic.begin(WorkflowStartupStage.REQUEST_RESERVED)
+            try:
+                from .checkpoint_readers import checkpoint_binding
+
+                root_binding = checkpoint_binding(reserved.verification.manifest)
+                await asyncio.to_thread(
+                    self._debug_control.initialize_run,
+                    canonical_run_dir,
+                    root_binding,
+                    target_workflow_id=reserved.verification.manifest.workflow_id,
+                    options=prepared.debug_options,
+                )
+            except Exception:
+                diagnostic.fail(None, reason=WorkflowStartupFailureReason.EXCEPTION)
+                await self._transition_strict_state(
+                    row,
+                    "failed_to_start",
+                    verification=reserved.verification,
+                )
+                append_lifecycle_event(
+                    canonical_run_dir,
+                    source="bridge",
+                    event="request_start_failed",
+                    run_id=row.run_id,
+                    workflow_id=row.workflow_id,
+                    state="failed_to_start",
+                    reason_code="debug_session_initialization_failed",
+                    exception_class="WorkflowDebugControlError",
+                )
+                failed_row = replace(row, state="failed_to_start")
+                raise WorkflowStartFailed(
+                    await self._snapshot_for_row(
+                        failed_row,
+                        forced_state="failed_to_start",
+                    )
+                ) from None
         with startup_diagnostic_scope(diagnostic):
             diagnostic.begin(WorkflowStartupStage.REQUEST_RESERVED)
             diagnostic.complete_if_active(WorkflowStartupStage.REQUEST_RESERVED)
@@ -3090,6 +3227,109 @@ class WorkflowService:
             inspection=inspection,
             expected_state=previous_state,
             reason_code=reason_code,
+        )
+
+    def _resolve_debug_run(
+        self,
+        run_id: str,
+        execution_id: str | None = None,
+    ) -> DebugRunContext:
+        if _RUN_ID.fullmatch(run_id) is None or (
+            execution_id is not None and _RUN_ID.fullmatch(execution_id) is None
+        ):
+            raise DebugControlError("debug_invalid")
+        try:
+            row, version = _find_request_lifecycle_by_run_id(self._state_root, run_id)
+        except Exception:
+            raise DebugControlError("debug_unavailable") from None
+        if row is None:
+            raise DebugControlError("debug_not_found")
+        if row.run_id != run_id or version not in {1, 2}:
+            raise DebugControlError("debug_binding_mismatch")
+        try:
+            from .checkpoint_readers import (
+                checkpoint_binding,
+                read_checkpoint_manifest,
+                verify_checkpoint_run,
+            )
+
+            run_directory = _validated_run_directory(self._state_root, row.run_id)
+            manifest_bytes = read_checkpoint_manifest(
+                self._state_root,
+                run_directory,
+                row.run_id,
+            )
+            verified = verify_checkpoint_run(
+                self._state_root,
+                row.run_id,
+                manifest_bytes,
+                expected_workflow_id=row.workflow_id,
+                expected_request_digest=row.request_digest,
+                allowed_roots=self._allowed_roots,
+            )
+        except Exception:
+            raise DebugControlError("debug_unavailable") from None
+        if verified is None:
+            raise DebugControlError("debug_unsupported")
+        from .d6_child_bindings import D6RootManifestV3, D6VerifiedRootContextV1
+        from .d6_reservation import D6ReservedRootV1
+        from .strict_manifest import StrictWorkflowManifestV2
+
+        verified_context: D6VerifiedRootContextV1 | None = None
+        manifest: StrictWorkflowManifestV2 | D6RootManifestV3
+        if isinstance(verified, D6ReservedRootV1):
+            verified_context = verified.context
+            manifest = verified.context.manifest
+        else:
+            manifest = verified.manifest
+        try:
+            binding = checkpoint_binding(manifest)
+        except Exception:
+            raise DebugControlError("debug_unavailable") from None
+        if (
+            binding.run_id != row.run_id
+            or binding.workflow_id != row.workflow_id
+            or manifest.workflow_id != row.workflow_id
+        ):
+            raise DebugControlError("debug_binding_mismatch")
+        if execution_id is None or execution_id == binding.execution_id:
+            return DebugRunContext(
+                run_id=row.run_id,
+                execution_id=binding.execution_id,
+                run_directory=run_directory,
+                binding=binding,
+                target_workflow_id=manifest.workflow_id,
+            )
+        if verified_context is None:
+            raise DebugControlError("debug_unsupported")
+        try:
+            from .checkpoint_readers import checkpoint_child_directory
+            from .d6_child_ledger_v2 import ChildInvocationLedgerV2
+
+            ledger = ChildInvocationLedgerV2(run_directory, verified_context)
+            child = ledger.find_child_by_execution_id(execution_id)
+            if child is None:
+                raise DebugControlError("debug_not_found")
+            if (
+                child.child_execution_id != execution_id
+                or child.root_run_id != row.run_id
+                or child.root_workflow_id != row.workflow_id
+            ):
+                raise DebugControlError("debug_binding_mismatch")
+            child_directory = checkpoint_child_directory(run_directory, execution_id)
+            if _is_symlink_or_junction(child_directory) or not child_directory.is_dir():
+                raise DebugControlError("debug_unavailable")
+            child_run_binding = checkpoint_binding(manifest, child)
+        except DebugControlError:
+            raise
+        except Exception:
+            raise DebugControlError("debug_unavailable") from None
+        return DebugRunContext(
+            run_id=row.run_id,
+            execution_id=child.child_execution_id,
+            run_directory=child_directory,
+            binding=child_run_binding,
+            target_workflow_id=child.child_workflow_id,
         )
 
     def _run_directory(self, run_id: str) -> Path:

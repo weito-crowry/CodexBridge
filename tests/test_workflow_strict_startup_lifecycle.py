@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import sqlite3
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -19,10 +19,13 @@ from codex_bridge.activity import ActivityStore
 from codex_bridge.config import BridgeConfig
 from codex_bridge.server import create_app
 from codex_bridge.ui_api import create_ui_app
+from codex_bridge.workflows.debug_control_service import parse_debug_start_options
 from codex_bridge.workflows.diagnostic_log import append_lifecycle_event, read_lifecycle_events
 from codex_bridge.workflows.manager import WorkflowWorkerStatus
 from codex_bridge.workflows.service import (
+    WorkflowRequestConflict,
     WorkflowService,
+    WorkflowStartFailed,
     _assert_strict_admission_capacity,
     _inspect_run,
     _RequestRow,
@@ -50,8 +53,10 @@ class _ControlledWorkerManager:
         self.allowed_roots = (str(workspace.resolve()),)
         self.enable_strict_agent = True
         self.enable_isolated_strict_runtime = True
+        self.enable_strict_child_workflows = True
         self._enable_isolated_strict_codex_jobs = False
         self.start_calls: list[Path] = []
+        self.before_dispatch: Callable[[Path], None] | None = None
         self._statuses: dict[str, WorkflowWorkerStatus] = {}
         self.initial_dbos_state = "absent"
 
@@ -69,12 +74,15 @@ class _ControlledWorkerManager:
         workspace_root: Path | None = None,
         max_live_codex_jobs: int = 1,
         strict_runtime: bool = False,
+        strict_child_workflows: bool = False,
         codex_bridge_port: int | None = None,
     ) -> object:
         assert mode == "start"
         assert strict_runtime is True
         assert workspace_root is not None
         assert max_live_codex_jobs == 1
+        if self.before_dispatch is not None:
+            self.before_dispatch(run_dir)
         self.start_calls.append(run_dir)
         manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
         launch_id = uuid4().hex
@@ -85,6 +93,7 @@ class _ControlledWorkerManager:
             "allowed_roots": list(self.allowed_roots),
             "shutdown_file": f"worker-shutdown-{launch_id}.request",
             "strict_runtime": True,
+            "strict_child_workflows": strict_child_workflows,
             "execution_mode": "authorized_agent",
             "codex_bridge_port": codex_bridge_port,
             "strict_agent_enabled": True,
@@ -231,14 +240,14 @@ async def _mcp_client(app) -> AsyncIterator[ClientSession]:
                 task_group.cancel_scope.cancel()
 
 
-def _strict_state(tmp_path: Path):
+def _strict_state(tmp_path: Path, *, request_schema_version: int = 1):
     source, _definition, contract, input_example = _read_recipe()
     state_root = tmp_path / "state"
     workspace = tmp_path / "workspace"
     state_root.mkdir(parents=True)
     workspace.mkdir()
     requests = StrictWorkflowRequestStore(state_root)
-    requests.initialize_new_database()
+    requests.initialize_new_database(schema_version=request_schema_version)
     definitions = StrictWorkflowDefinitionStore(state_root)
     definitions.initialize_new_database()
     repository = StrictWorkflowDefinitionRepository(state_root, store=definitions)
@@ -339,6 +348,12 @@ async def test_strict_http_start_accepts_pending_and_get_tracks_lifecycle(
         )
         assert pending.status_code == 202
         assert pending.json()["status"] == "starting"
+        debug_off = await client.get(
+            f"/ui-api/control/workflow-runs/{run_dir.name}/debug", headers=headers
+        )
+        assert debug_off.status_code == 404
+        assert debug_off.json() == {"error": "debug_not_found"}
+        assert not (run_dir / "debug_session.sqlite").exists()
 
         replay = await client.post(
             f"/ui-api/control/workflow-definitions/{revision.definition_id}/runs",
@@ -369,6 +384,269 @@ async def test_strict_http_start_accepts_pending_and_get_tracks_lifecycle(
     assert reservation is not None
     assert reservation.state == "starting"
     assert len(manager.start_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_strict_debug_start_persists_initial_breakpoints_before_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    monkeypatch.setattr(service_module, "missing_workflow_dependencies", lambda: [])
+    monkeypatch.setattr(service_module, "_WORKER_START_TIMEOUT_SECONDS", 0.0)
+    state_root, workspace, repository, revision, input_example = _strict_state(tmp_path)
+    manager = _ControlledWorkerManager(state_root, workspace)
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+        enable_strict_agent=True,
+    )
+    pre_dispatch_states: list[dict[str, object]] = []
+
+    def inspect_before_dispatch(run_directory: Path) -> None:
+        state = service.debug_control.read_state(run_directory.name).to_json()
+        pre_dispatch_states.append(state)
+
+    manager.before_dispatch = inspect_before_dispatch
+    app = create_ui_app(
+        _FakeBridge(),
+        ActivityStore(),
+        _service_settings(tmp_path),
+        workflow_service=service,
+        workflow_definitions=repository,
+    )
+    body = _service_args(revision, workspace, input_example)
+    body["input"] = body.pop("input_data")
+    body.pop("definition_id")
+    body["debug"] = {
+        "enabled": True,
+        "initial_breakpoints": [{"node_pointer": "/do/0/agent", "scope": "do", "enabled": True}],
+    }
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 1234)),
+        base_url="http://localhost",
+    ) as client:
+        started = await client.post(
+            f"/ui-api/control/workflow-definitions/{revision.definition_id}/runs",
+            headers={"authorization": f"Bearer {_TOKEN}"},
+            json=body,
+        )
+        assert started.status_code == 202, started.text
+        state_response = await client.get(
+            f"/ui-api/control/workflow-runs/{started.json()['run_id']}/debug",
+            headers={"authorization": f"Bearer {_TOKEN}"},
+        )
+        replay = await client.post(
+            f"/ui-api/control/workflow-definitions/{revision.definition_id}/runs",
+            headers={"authorization": f"Bearer {_TOKEN}"},
+            json=body,
+        )
+        changed_debug = dict(body)
+        changed_debug["debug"] = {
+            "enabled": True,
+            "initial_breakpoints": [{"node_pointer": "/do/1/agent"}],
+        }
+        conflicting_replay = await client.post(
+            f"/ui-api/control/workflow-definitions/{revision.definition_id}/runs",
+            headers={"authorization": f"Bearer {_TOKEN}"},
+            json=changed_debug,
+        )
+
+    assert len(pre_dispatch_states) == 1
+    assert pre_dispatch_states[0]["state"] == "ACTIVE"
+    assert pre_dispatch_states[0]["revision"] == 0
+    assert len(pre_dispatch_states[0]["breakpoints"]) == 1
+    assert pre_dispatch_states[0]["breakpoints"][0]["node_pointer"] == "/do/0/agent"
+    assert state_response.status_code == 200
+    assert state_response.json()["breakpoints"] == pre_dispatch_states[0]["breakpoints"]
+    assert replay.status_code == 202
+    assert replay.json()["run_id"] == started.json()["run_id"]
+    assert conflicting_replay.status_code == 409
+    assert conflicting_replay.json() == {"error": "request_id_conflict"}
+    assert len(manager.start_calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("run_kind", "initial_debug", "replay_mode", "conflict"),
+    [
+        ("strict", False, "enabled", True),
+        ("strict", True, "omitted", True),
+        ("strict", True, "disabled", True),
+        ("strict", True, "enabled", False),
+        ("strict", False, "omitted", False),
+        ("d6", False, "enabled", True),
+        ("d6", True, "omitted", True),
+        ("d6", True, "disabled", True),
+        ("d6", True, "enabled", False),
+        ("d6", False, "omitted", False),
+    ],
+)
+async def test_saved_workflow_replay_requires_same_debug_start_mode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_kind: str,
+    initial_debug: bool,
+    replay_mode: str,
+    conflict: bool,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    monkeypatch.setattr(service_module, "missing_workflow_dependencies", lambda: [])
+    monkeypatch.setattr(service_module, "_WORKER_START_TIMEOUT_SECONDS", 0.0)
+    state_root, workspace, repository, revision, input_example = _strict_state(
+        tmp_path,
+        request_schema_version=2 if run_kind == "d6" else 1,
+    )
+    input_data: dict[str, object]
+    if run_kind == "d6":
+        from tests.test_workflow_d6_i5c2_production_integration import (
+            _child_yaml,
+            _contract,
+            _root_yaml,
+        )
+
+        child = repository.create(
+            mutation_request_id="debug-replay-child-create-01",
+            source_yaml=_child_yaml("debug-replay-child"),
+            max_live_codex_jobs=1,
+            contract=_contract(child=True),
+        )
+        root = repository.create_d6(
+            mutation_request_id="debug-replay-root-create-01",
+            source_yaml=_root_yaml(child.definition_id, name="debug-replay-root"),
+            max_live_codex_jobs=1,
+            contract=_contract(),
+        )
+        definition_id = root.definition_id
+        definition_revision = root.revision
+        input_data = {"items": []}
+    else:
+        definition_id = revision.definition_id
+        definition_revision = revision.revision
+        input_data = _input_for_saved_run(copy.deepcopy(input_example))
+
+    manager = _ControlledWorkerManager(state_root, workspace)
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+        enable_strict_agent=True,
+        enable_strict_child_workflows=run_kind == "d6",
+    )
+
+    def options_for(mode: str):
+        if mode == "omitted":
+            return None
+        return parse_debug_start_options({"enabled": mode == "enabled", "initial_breakpoints": []})
+
+    request = {
+        "repository": repository,
+        "definition_id": definition_id,
+        "revision": definition_revision,
+        "client_request_id": "debug-replay-mode-request-01",
+        "input_data": input_data,
+        "workspace_root": str(workspace),
+    }
+    initial_options = options_for("enabled" if initial_debug else "disabled")
+    if run_kind == "d6":
+        from codex_bridge.workflows.checkpoint_readers import checkpoint_binding
+
+        reserved = service._reserve_d6_root(
+            definition_id=definition_id,
+            revision=definition_revision,
+            client_request_id=request["client_request_id"],
+            input_data=input_data,
+            workspace_root=str(workspace),
+            debug_options=initial_options,
+        )
+        assert not reserved.replayed
+        run_directory = reserved.run_directory
+        run_id = reserved.reservation.run_id
+        if initial_options is not None:
+            service.debug_control.initialize_run(
+                run_directory,
+                checkpoint_binding(reserved.context.manifest),
+                target_workflow_id=reserved.context.manifest.workflow_id,
+                options=initial_options,
+            )
+    else:
+        started = await service.start_saved_workflow(
+            **request,
+            debug_options=initial_options,
+        )
+        run_directory = manager.start_calls[0]
+        run_id = started.run_id
+        manager.write_running_evidence(run_directory, started.workflow_id)
+    if initial_debug:
+        service.debug_control.add_breakpoint(
+            run_id,
+            "/do/0/replay-only-breakpoint",
+            scope="do",
+            enabled=True,
+            expected_revision=0,
+        )
+    manifest_path = run_directory / "manifest.json"
+    initial_request_digest = json.loads(manifest_path.read_text(encoding="utf-8"))["request_digest"]
+
+    if conflict:
+        with pytest.raises(WorkflowRequestConflict):
+            await service.start_saved_workflow(
+                **request,
+                debug_options=options_for(replay_mode),
+            )
+        if run_kind == "d6":
+            existing = service_module._find_request_base(
+                state_root,
+                request["client_request_id"],
+            )
+            assert existing is not None
+            assert existing.state == "queued"
+    else:
+        replay = await service.start_saved_workflow(
+            **request,
+            debug_options=options_for(replay_mode),
+        )
+        assert replay.run_id == run_id
+
+    assert len(manager.start_calls) == (0 if run_kind == "d6" else 1)
+    assert json.loads(manifest_path.read_text(encoding="utf-8"))["request_digest"] == (
+        initial_request_digest
+    )
+
+
+@pytest.mark.asyncio
+async def test_debug_initialization_failure_never_dispatches_worker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    monkeypatch.setattr(service_module, "missing_workflow_dependencies", lambda: [])
+    state_root, workspace, repository, revision, input_example = _strict_state(tmp_path)
+    manager = _ControlledWorkerManager(state_root, workspace)
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+        enable_strict_agent=True,
+    )
+
+    def fail_initialization(*_args: object, **_kwargs: object) -> None:
+        raise OSError("private storage detail")
+
+    monkeypatch.setattr(service.debug_control, "initialize_run", fail_initialization)
+    args = _service_args(revision, workspace, input_example)
+    options = parse_debug_start_options({"enabled": True, "initial_breakpoints": []})
+    assert options is not None
+
+    with pytest.raises(WorkflowStartFailed):
+        await service.start_saved_workflow(repository=repository, **args, debug_options=options)
+
+    assert manager.start_calls == []
 
 
 @pytest.mark.asyncio

@@ -25,6 +25,7 @@ from .api import (
     _json_payload,
     _workflow_start_json,
 )
+from .debug_control_service import DebugControlError, parse_debug_start_options
 from .definition_contract import (
     CONTRACT_MISSING,
     compile_definition_contract,
@@ -283,6 +284,7 @@ def create_workflow_definition_routes(
                 "input",
                 "project_id",
                 "workspace_id",
+                "debug",
             }:
                 raise WorkflowRequestError("request contains unsupported fields")
             if not {"client_request_id", "revision"} <= set(payload):
@@ -293,6 +295,9 @@ def create_workflow_definition_routes(
                 raise WorkflowRequestError("client_request_id must be a string")
             if type(revision) is not int or revision < 1:
                 raise WorkflowRequestError("revision must be a positive integer")
+            debug_options = (
+                parse_debug_start_options(payload["debug"]) if "debug" in payload else None
+            )
             workspace_root_value: object
             has_project_selection = "project_id" in payload or "workspace_id" in payload
             if has_project_selection:
@@ -330,6 +335,7 @@ def create_workflow_definition_routes(
                 client_request_id=client_request_id,
                 input_data=payload.get("input", {}),
                 workspace_root=workspace_root,
+                debug_options=debug_options,
             )
             return JSONResponse(
                 {
@@ -347,6 +353,14 @@ def create_workflow_definition_routes(
             return JSONResponse({"error": "workflow_input_invalid"}, status_code=400)
         except WorkflowRequestError:
             return _invalid_error()
+        except DebugControlError as error:
+            return JSONResponse(
+                {"error": error.error_code},
+                status_code={
+                    "debug_invalid": 400,
+                    "debug_unsupported": 422,
+                }.get(error.error_code, 503),
+            )
         except WorkflowRequestConflict:
             return JSONResponse({"error": "request_id_conflict"}, status_code=409)
         except WorkflowConcurrencyConflict as error:

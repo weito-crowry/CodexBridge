@@ -239,6 +239,16 @@ class DebugBreakpoint:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class InitialDebugBreakpoint:
+    node_pointer: str = field(repr=False)
+    scope: str | None = field(default=None, repr=False)
+    enabled: bool = True
+
+    def __repr__(self) -> str:
+        return "InitialDebugBreakpoint(<redacted>)"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class BreakpointMutationResult:
     breakpoint_id: str
     session_revision: int
@@ -339,9 +349,14 @@ class DebugSessionStore:
         binding: ExecutionCheckpointRunBinding,
         *,
         target_workflow_id: str,
+        initial_breakpoints: tuple[InitialDebugBreakpoint, ...] = (),
+        initialization_identity: str | None = None,
         _fault_injector: _FaultInjector | None = None,
     ) -> DebugSessionStore:
         """Create schema v1 and the initial ACTIVE session exactly once."""
+        _validate_initial_breakpoints(initial_breakpoints)
+        if initialization_identity is not None:
+            _validate_sha256_value(initialization_identity)
         store = cls(run_directory, binding, target_workflow_id)
         root = store._resolve_run_directory()
         database = root / _DATABASE_NAME
@@ -360,7 +375,11 @@ class DebugSessionStore:
         created_by_call = False
         initialized = False
         now = _utc_now()
-        session_id = uuid.uuid4().hex
+        session_id = (
+            uuid.uuid4().hex
+            if initialization_identity is None
+            else _debug_session_id(binding, target_workflow_id, initialization_identity)
+        )
         try:
             with database.open("xb"):
                 pass
@@ -408,6 +427,27 @@ class DebugSessionStore:
                 """,
                 (session_id, now, now),
             )
+            for breakpoint in initial_breakpoints:
+                breakpoint_id = _breakpoint_id(
+                    target_workflow_id,
+                    breakpoint.node_pointer,
+                    breakpoint.scope,
+                )
+                connection.execute(
+                    """
+                    INSERT INTO breakpoints (
+                        breakpoint_id, node_pointer, scope, enabled, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        breakpoint_id,
+                        breakpoint.node_pointer,
+                        breakpoint.scope,
+                        int(breakpoint.enabled),
+                        now,
+                        now,
+                    ),
+                )
             connection.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
             _fault_checkpoint(_fault_injector, "after_schema")
             _check_schema(connection)
@@ -475,6 +515,19 @@ class DebugSessionStore:
         def read(connection: sqlite3.Connection) -> tuple[DebugBreakpoint, ...]:
             rows = connection.execute("SELECT * FROM breakpoints ORDER BY breakpoint_id").fetchall()
             return tuple(_breakpoint_from_row(row, self._target_workflow_id) for row in rows)
+
+        return self._read(read)
+
+    def read_state(self) -> tuple[DebugSessionSnapshot, tuple[DebugBreakpoint, ...]]:
+        """Read session revision and its breakpoints from one SQLite snapshot."""
+
+        def read(
+            connection: sqlite3.Connection,
+        ) -> tuple[DebugSessionSnapshot, tuple[DebugBreakpoint, ...]]:
+            session = self._read_session_snapshot(connection)
+            rows = connection.execute("SELECT * FROM breakpoints ORDER BY breakpoint_id").fetchall()
+            breakpoints = tuple(_breakpoint_from_row(row, self._target_workflow_id) for row in rows)
+            return session, breakpoints
 
         return self._read(read)
 
@@ -1673,6 +1726,24 @@ def _breakpoint_id(target_workflow_id: str, node_pointer: str, scope: str | None
     )
 
 
+def _debug_session_id(
+    binding: ExecutionCheckpointRunBinding,
+    target_workflow_id: str,
+    initialization_identity: str,
+) -> str:
+    return _sha256(
+        canonical_json(
+            {
+                "domain": "codexbridge.debug.session-initialization.v1",
+                "run_id": binding.run_id,
+                "binding_digest": binding.binding_digest,
+                "target_workflow_id": target_workflow_id,
+                "initialization_identity": initialization_identity,
+            }
+        )
+    )[:32]
+
+
 def _breakpoint_from_row(row: sqlite3.Row, target_workflow_id: str) -> DebugBreakpoint:
     try:
         breakpoint_id = row["breakpoint_id"]
@@ -1811,6 +1882,23 @@ def _validate_identifier(value: object) -> None:
 def _validate_revision(value: object) -> None:
     if type(value) is not int or value < 0:
         raise DebugSessionInvalidMetadata()
+
+
+def _validate_initial_breakpoints(value: object) -> None:
+    if type(value) is not tuple:
+        raise DebugSessionInvalidMetadata()
+    identities: set[tuple[str, str | None]] = set()
+    for breakpoint in value:
+        if type(breakpoint) is not InitialDebugBreakpoint:
+            raise DebugSessionInvalidMetadata()
+        _validate_identifier(breakpoint.node_pointer)
+        if breakpoint.scope is not None:
+            _validate_identifier(breakpoint.scope)
+        _validate_bool(breakpoint.enabled)
+        identity = (breakpoint.node_pointer, breakpoint.scope)
+        if identity in identities:
+            raise DebugSessionInvalidMetadata()
+        identities.add(identity)
 
 
 def _validate_bool(value: object) -> None:
