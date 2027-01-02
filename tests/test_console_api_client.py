@@ -174,6 +174,32 @@ def test_api_client_uses_fixed_base_url_and_finished_json_callback() -> None:
     assert reply.deleted
 
 
+@pytest.mark.parametrize(("running_only", "expected_value"), [(True, "true"), (False, "false")])
+def test_api_client_serializes_boolean_query_values_as_lowercase(
+    running_only: bool, expected_value: str
+) -> None:
+    _application()
+    manager = FakeManager([FakeReply(b'{"threads":[]}')])
+    client = ApiClient("http://127.0.0.1:8001", manager=manager)
+
+    assert client.get_json(
+        "/ui-api/threads",
+        key="threads",
+        query={
+            "limit": 100,
+            "running_only": running_only,
+            "cursor": "a b&c/d",
+            "optional": None,
+            "legacy": 1,
+        },
+    )
+
+    assert bytes(manager.requests[0].url().toEncoded()).decode("ascii") == (
+        "http://127.0.0.1:8001/ui-api/threads?limit=100"
+        f"&running_only={expected_value}&cursor=a%20b%26c/d&legacy=1"
+    )
+
+
 def test_api_client_suppresses_duplicate_key_and_maps_network_error() -> None:
     _application()
     first = FakeReply(b"{}")

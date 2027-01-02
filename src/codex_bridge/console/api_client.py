@@ -159,7 +159,10 @@ class ApiClient(QObject):
             query_items = QUrlQuery()
             for key, value in query.items():
                 if value is not None:
-                    query_items.addQueryItem(str(key), str(value))
+                    serialized_value = (
+                        ("true" if value else "false") if isinstance(value, bool) else str(value)
+                    )
+                    query_items.addQueryItem(str(key), serialized_value)
             url.setQuery(query_items)
         return url
 
