@@ -137,6 +137,18 @@ async def test_saved_run_tool_uses_shared_service_fixed_revision_and_safe_respon
         catalog = await client.list_tools()
         accepted = await client.call_tool(_RUN_START_TOOL, arguments)
         replayed = await client.call_tool(_RUN_START_TOOL, arguments)
+        disabled_replay = await client.call_tool(
+            _RUN_START_TOOL,
+            {**arguments, "debug": {"enabled": False}},
+        )
+        unsupported_debug = await client.call_tool(
+            _RUN_START_TOOL,
+            {
+                **arguments,
+                "client_request_id": "mcp-saved-debug-unsupported",
+                "debug": {"enabled": True},
+            },
+        )
 
     assert _RUN_START_TOOL in {tool.name for tool in catalog.tools}
     assert accepted.structured_content["definition_id"] == first.definition_id
@@ -150,6 +162,8 @@ async def test_saved_run_tool_uses_shared_service_fixed_revision_and_safe_respon
     )
     assert accepted.structured_content["task_kind"] == "workflow_root"
     assert accepted.structured_content == replayed.structured_content
+    assert accepted.structured_content == disabled_replay.structured_content
+    assert unsupported_debug.structured_content == {"error": "debug_unsupported"}
     assert "private prompt must not return" not in str(accepted.structured_content)
     assert "newer private prompt" not in str(accepted.structured_content)
     assert "private input must not return" not in str(accepted.structured_content)

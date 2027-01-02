@@ -685,6 +685,67 @@ async def test_mcp_saved_start_returns_accepted_starting_without_respawn(
 
 
 @pytest.mark.asyncio
+async def test_mcp_saved_start_debug_opt_in_and_replay_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from codex_bridge.workflows import service as service_module
+
+    monkeypatch.setattr(service_module, "missing_workflow_dependencies", lambda: [])
+    monkeypatch.setattr(service_module, "_WORKER_START_TIMEOUT_SECONDS", 0.0)
+    state_root, workspace, repository, revision, input_example = _strict_state(tmp_path)
+    manager = _ControlledWorkerManager(state_root, workspace)
+    service = WorkflowService(
+        manager,
+        codex_bridge_port=18001,
+        enable_isolated_strict_runtime=True,
+        enable_strict_agent=True,
+    )
+    dispatch_debug_states: list[dict[str, object]] = []
+    manager.before_dispatch = lambda run_dir: dispatch_debug_states.append(
+        service.debug_control.read_state(run_dir.name).to_json()
+    )
+    runtime = _McpRuntime(repository, service)
+    app = create_app(
+        _service_settings(tmp_path, mcp=True),
+        runtime_factory=lambda _settings: runtime,
+    )
+    arguments = _service_args(revision, workspace, input_example)
+    arguments["input"] = arguments.pop("input_data")
+    arguments["debug"] = {
+        "enabled": True,
+        "initial_breakpoints": [{"node_pointer": "/do/0/replay-only-breakpoint", "scope": "do"}],
+    }
+
+    async with _mcp_client(app) as client:
+        catalog = await client.list_tools()
+        started = await client.call_tool(_WORKFLOW_RUN_START, arguments)
+        same_debug_replay = await client.call_tool(_WORKFLOW_RUN_START, arguments)
+        no_debug_replay = await client.call_tool(
+            _WORKFLOW_RUN_START, {key: value for key, value in arguments.items() if key != "debug"}
+        )
+        disabled_debug_replay = await client.call_tool(
+            _WORKFLOW_RUN_START,
+            {**arguments, "debug": {"enabled": False}},
+        )
+
+    start_tool = next(tool for tool in catalog.tools if tool.name == _WORKFLOW_RUN_START)
+    start_schema = start_tool.input_schema
+    assert "debug" in start_schema["properties"]
+    assert "debug" not in start_schema.get("required", [])
+    assert started.structured_content["status"] == "starting"
+    assert same_debug_replay.structured_content == started.structured_content
+    assert no_debug_replay.structured_content == {"error": "request_id_conflict"}
+    assert disabled_debug_replay.structured_content == {"error": "request_id_conflict"}
+    assert len(manager.start_calls) == 1
+    assert len(dispatch_debug_states) == 1
+    assert dispatch_debug_states[0]["state"] == "ACTIVE"
+    assert [item["node_pointer"] for item in dispatch_debug_states[0]["breakpoints"]] == [
+        "/do/0/replay-only-breakpoint"
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("status", "worker_state", "strict_verified", "inspection_error"),
     [

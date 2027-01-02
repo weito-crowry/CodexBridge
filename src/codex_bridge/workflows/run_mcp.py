@@ -10,6 +10,7 @@ from pydantic import Field
 
 from ..config import BridgeConfig
 from ..ui_api import _app_server_ready
+from .debug_control_service import DebugControlError, parse_debug_start_options
 from .definitions import (
     DefinitionError,
     DefinitionInvalid,
@@ -36,6 +37,8 @@ from .service import (
 
 _MAX_RUN_START_RESPONSE_BYTES = 16 * 1024
 _RUN_INPUT_ARGUMENT_FIELD: Any = Field(default_factory=lambda: _SAVED_RUN_INPUT_MISSING)
+_DEBUG_START_ARGUMENT_MISSING = object()
+_DEBUG_START_ARGUMENT_FIELD: Any = Field(default_factory=lambda: _DEBUG_START_ARGUMENT_MISSING)
 
 
 def register_workflow_run_start_tool(
@@ -65,6 +68,7 @@ def register_workflow_run_start_tool(
         client_request_id: str,
         workspace_root: str,
         input: dict[str, Any] | None = _RUN_INPUT_ARGUMENT_FIELD,
+        debug: dict[str, Any] | None = _DEBUG_START_ARGUMENT_FIELD,
     ) -> dict[str, Any]:
         """Start one fixed revision of a saved Workflow definition."""
         if "execute" not in config.workflow_mcp_permissions:
@@ -76,7 +80,14 @@ def register_workflow_run_start_tool(
             return {"error": "bridge_not_ready"}
         if _has_unexpected_arguments(
             ctx,
-            {"definition_id", "revision", "client_request_id", "workspace_root", "input"},
+            {
+                "definition_id",
+                "revision",
+                "client_request_id",
+                "workspace_root",
+                "input",
+                "debug",
+            },
         ):
             return {"error": "invalid_workflow_request"}
         if (
@@ -93,6 +104,12 @@ def register_workflow_run_start_tool(
         ):
             return {"error": "invalid_workflow_request"}
         try:
+            debug_options = (
+                None if debug is _DEBUG_START_ARGUMENT_MISSING else parse_debug_start_options(debug)
+            )
+        except DebugControlError as error:
+            return {"error": error.error_code}
+        try:
             snapshot = await service.start_saved_workflow(
                 repository=repository,
                 definition_id=definition_id,
@@ -101,6 +118,7 @@ def register_workflow_run_start_tool(
                 workspace_root=workspace_root,
                 input_data=({} if input is _SAVED_RUN_INPUT_MISSING else input),
                 legacy_null_input_as_empty=True,
+                debug_options=debug_options,
             )
             return _bounded_run_response(
                 _run_response(snapshot, definition_id=definition_id, revision=revision)
@@ -117,6 +135,8 @@ def register_workflow_run_start_tool(
             return {"error": "workflow_input_invalid"}
         except WorkflowRequestError:
             return {"error": "invalid_workflow_request"}
+        except DebugControlError as error:
+            return {"error": error.error_code}
         except WorkflowRequestConflict:
             return {"error": "request_id_conflict"}
         except WorkflowConcurrencyConflict as error:
